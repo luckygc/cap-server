@@ -556,10 +556,43 @@ class Format2ProtocolTest {
         nonBlockingEntry.put("instrMeta", instrMeta);
         String nonBlockingToken =
                 sign(Map.of("expected", List.of(nonBlockingEntry)), future(), now(), null);
+        assertFailure(
+                protocol()
+                        .validate(
+                                request(nonBlockingToken, List.of(Map.of("blocked", true))), null),
+                "instr_missing",
+                true);
+        assertFailure(
+                protocol()
+                        .validate(
+                                request(
+                                        nonBlockingToken,
+                                        List.of(Map.of("blocked", true, "timeout", true))),
+                                null),
+                "instr_timeout",
+                true);
         assertThat(
                         protocol()
                                 .validate(
-                                        request(nonBlockingToken, List.of(Map.of("blocked", true))),
+                                        request(
+                                                nonBlockingToken,
+                                                List.of(
+                                                        Map.of(
+                                                                "blocked",
+                                                                true,
+                                                                "instr",
+                                                                fixtureSolution.get("instr")))),
+                                        null))
+                .isInstanceOf(Format2Protocol.Validated.class);
+        assertThat(
+                        protocol()
+                                .validate(
+                                        request(
+                                                nonBlockingToken,
+                                                List.of(
+                                                        Map.of(
+                                                                "instr",
+                                                                fixtureSolution.get("instr")))),
                                         null))
                 .isInstanceOf(Format2Protocol.Validated.class);
     }

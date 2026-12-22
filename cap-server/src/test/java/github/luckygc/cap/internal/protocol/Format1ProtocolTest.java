@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 
 import github.luckygc.cap.ChallengeOptions;
 import github.luckygc.cap.ChallengeResponse;
+import github.luckygc.cap.InstrumentationOptions;
 import github.luckygc.cap.RedeemRequest;
+import github.luckygc.cap.internal.crypto.EncryptedMetadataCodec;
 import github.luckygc.cap.internal.crypto.JwtCodec;
 import github.luckygc.cap.internal.json.ProtocolJsonCodec;
 import github.luckygc.cap.utils.RandomUtil;
@@ -18,6 +20,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jspecify.annotations.Nullable;
@@ -321,6 +324,112 @@ class Format1ProtocolTest {
         assertFailure(
                 protocol(2, 8, 2).validateComponents(true, tampered, List.of(301, 445), null),
                 "invalid_token");
+    }
+
+    @Test
+    @DisplayName("Format 1 在 blockAutomatedBrowsers=false 时不因 instrBlocked 跳过 instrumentation 验证")
+    void requiresInstrumentationWhenBlockAutomatedBrowsersIsFalse() {
+        Format1Protocol nonBlockingProtocol =
+                new Format1Protocol(
+                        SECRET,
+                        1,
+                        4,
+                        1,
+                        InstrumentationOptions.defaults(),
+                        CLOCK,
+                        new SecureRandom());
+        ChallengeResponse.Format1 nonBlocking =
+                nonBlockingProtocol.generate(ChallengeOptions.defaults());
+        long nonce = solveSingle(nonBlocking.token(), 4, 1);
+        RedeemRequest.InstrumentationResult validInstr =
+                validInstrumentationResult(nonBlocking.token());
+
+        assertThat(
+                        nonBlockingProtocol.validate(
+                                new RedeemRequest(
+                                        nonBlocking.token(), List.of(nonce), null, true, false),
+                                null))
+                .isEqualTo(new ProtocolFailure("instr_missing", true, null));
+        assertThat(
+                        nonBlockingProtocol.validate(
+                                new RedeemRequest(
+                                        nonBlocking.token(), List.of(nonce), null, true, true),
+                                null))
+                .isEqualTo(new ProtocolFailure("instr_timeout", true, null));
+        assertThat(
+                        nonBlockingProtocol.validate(
+                                new RedeemRequest(
+                                        nonBlocking.token(),
+                                        List.of(nonce),
+                                        validInstr,
+                                        true,
+                                        false),
+                                null))
+                .isInstanceOf(Format1Protocol.Validated.class);
+        assertThat(
+                        nonBlockingProtocol.validate(
+                                new RedeemRequest(
+                                        nonBlocking.token(),
+                                        List.of(nonce),
+                                        validInstr,
+                                        false,
+                                        false),
+                                null))
+                .isInstanceOf(Format1Protocol.Validated.class);
+
+        Format1Protocol blockingProtocol =
+                new Format1Protocol(
+                        SECRET,
+                        1,
+                        4,
+                        1,
+                        InstrumentationOptions.builder().blockAutomatedBrowsers(true).build(),
+                        CLOCK,
+                        new SecureRandom());
+        ChallengeResponse.Format1 blocking = blockingProtocol.generate(ChallengeOptions.defaults());
+        long blockingNonce = solveSingle(blocking.token(), 4, 1);
+
+        assertThat(
+                        blockingProtocol.validate(
+                                new RedeemRequest(
+                                        blocking.token(),
+                                        List.of(blockingNonce),
+                                        null,
+                                        true,
+                                        false),
+                                null))
+                .isEqualTo(new ProtocolFailure("instr_automated_browser", true, null));
+    }
+
+    private static long solveSingle(String token, int size, int difficulty) {
+        String salt = salt(token, size);
+        String target = target(token, difficulty);
+        for (long nonce = 0; nonce < 1_000_000; nonce++) {
+            if (Format1Protocol.sha256Hex(salt + nonce).startsWith(target)) {
+                return nonce;
+            }
+        }
+        throw new AssertionError("solution not found");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static RedeemRequest.InstrumentationResult validInstrumentationResult(String token) {
+        Map<String, @Nullable Object> payload = new JwtCodec(SECRET).verify(token).orElseThrow();
+        String encrypted = (String) payload.get("ei");
+        assertThat(encrypted).isNotNull();
+        Map<String, @Nullable Object> meta =
+                new EncryptedMetadataCodec(SECRET, new FixedSecureRandom())
+                        .decryptFormat1(encrypted)
+                        .orElseThrow();
+        List<String> vars = (List<String>) meta.get("vars");
+        List<Number> expectedVals = (List<Number>) meta.get("expectedVals");
+        assertThat(vars).isNotNull();
+        assertThat(expectedVals).isNotNull();
+        Map<String, Object> state = new LinkedHashMap<>();
+        for (int index = 0; index < vars.size(); index++) {
+            state.put(vars.get(index), expectedVals.get(index).intValue());
+        }
+        return new RedeemRequest.InstrumentationResult((String) meta.get("id"), state, now());
     }
 
     private static Format1Protocol protocol(int count, int size, int difficulty) {
