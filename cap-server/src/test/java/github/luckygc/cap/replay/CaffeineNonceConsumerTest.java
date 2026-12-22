@@ -177,9 +177,162 @@ class CaffeineNonceConsumerTest {
                 .isThrownBy(() -> new CaffeineNonceConsumer(10_000_001));
     }
 
+    @Test
+    @DisplayName("混合 TTL 按各自到期时间乱序淘汰")
+    void expiresMixedTtlEntriesInDeadlineOrder() {
+        FakeTicker ticker = new FakeTicker();
+        CaffeineNonceConsumer consumer = new CaffeineNonceConsumer(10, ticker);
+
+        assertThat(consumer.consume("long", Duration.ofSeconds(30))).isTrue();
+        assertThat(consumer.consume("short", Duration.ofSeconds(5))).isTrue();
+        assertThat(consumer.consume("medium", Duration.ofSeconds(15))).isTrue();
+        assertThat(consumer.estimatedSize()).isEqualTo(3);
+
+        ticker.advance(Duration.ofSeconds(5));
+        assertThat(consumer.consume("long", Duration.ofSeconds(30))).isFalse();
+        assertThat(consumer.consume("medium", Duration.ofSeconds(15))).isFalse();
+        assertThat(consumer.consume("short", Duration.ofSeconds(5))).isTrue();
+        assertThat(consumer.estimatedSize()).isEqualTo(3);
+
+        ticker.advance(Duration.ofSeconds(10));
+        assertThat(consumer.consume("long", Duration.ofSeconds(30))).isFalse();
+        assertThat(consumer.consume("medium", Duration.ofSeconds(15))).isTrue();
+
+        ticker.advance(Duration.ofSeconds(15));
+        assertThat(consumer.consume("long", Duration.ofSeconds(30))).isTrue();
+    }
+
+    @Test
+    @DisplayName("部分条目到期后仅恢复对应容量")
+    void recoversCapacityAfterPartialExpiry() {
+        FakeTicker ticker = new FakeTicker();
+        CaffeineNonceConsumer consumer = new CaffeineNonceConsumer(3, ticker);
+
+        assertThat(consumer.consume("keep", Duration.ofSeconds(60))).isTrue();
+        assertThat(consumer.consume("expire-a", Duration.ofSeconds(10))).isTrue();
+        assertThat(consumer.consume("expire-b", Duration.ofSeconds(20))).isTrue();
+        assertThatThrownBy(() -> consumer.consume("overflow", Duration.ofSeconds(60)))
+                .isInstanceOf(IllegalStateException.class);
+
+        ticker.advance(Duration.ofSeconds(10));
+        assertThat(consumer.consume("new-1", Duration.ofSeconds(60))).isTrue();
+        assertThat(consumer.estimatedSize()).isEqualTo(3);
+        assertThatThrownBy(() -> consumer.consume("new-2", Duration.ofSeconds(60)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(consumer.consume("keep", Duration.ofSeconds(60))).isFalse();
+        assertThat(consumer.consume("expire-b", Duration.ofSeconds(60))).isFalse();
+
+        ticker.advance(Duration.ofSeconds(10));
+        assertThat(consumer.consume("new-2", Duration.ofSeconds(60))).isTrue();
+        assertThat(consumer.estimatedSize()).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("已过期签名重新插入后沿用新 TTL 且不污染容量")
+    void reinsertingExpiredSignatureUsesNewTtlAndExactSize() {
+        FakeTicker ticker = new FakeTicker();
+        CaffeineNonceConsumer consumer = new CaffeineNonceConsumer(2, ticker);
+
+        assertThat(consumer.consume("sig", Duration.ofSeconds(5))).isTrue();
+        assertThat(consumer.consume("other", Duration.ofSeconds(60))).isTrue();
+
+        ticker.advance(Duration.ofSeconds(5));
+        assertThat(consumer.consume("sig", Duration.ofSeconds(30))).isTrue();
+        assertThat(consumer.estimatedSize()).isEqualTo(2);
+
+        ticker.advance(Duration.ofSeconds(10));
+        assertThat(consumer.consume("sig", Duration.ofSeconds(30))).isFalse();
+        assertThat(consumer.estimatedSize()).isEqualTo(2);
+
+        ticker.advance(Duration.ofSeconds(20));
+        assertThat(consumer.consume("sig", Duration.ofSeconds(10))).isTrue();
+        assertThat(consumer.estimatedSize()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("cleanUp 主动清理已过期条目并更新 estimatedSize")
+    void cleanUpEvictsExpiredEntriesAndUpdatesEstimatedSize() {
+        FakeTicker ticker = new FakeTicker();
+        CaffeineNonceConsumer consumer = new CaffeineNonceConsumer(10, ticker);
+
+        assertThat(consumer.consume("short-1", Duration.ofSeconds(5))).isTrue();
+        assertThat(consumer.consume("short-2", Duration.ofSeconds(5))).isTrue();
+        assertThat(consumer.consume("long-1", Duration.ofSeconds(30))).isTrue();
+        assertThat(consumer.estimatedSize()).isEqualTo(3);
+
+        ticker.advance(Duration.ofSeconds(5));
+        consumer.cleanUp();
+        assertThat(consumer.estimatedSize()).isEqualTo(1);
+
+        ticker.advance(Duration.ofSeconds(25));
+        consumer.cleanUp();
+        assertThat(consumer.estimatedSize()).isZero();
+    }
+
+    @Test
+    @DisplayName("Ticker 跨越 Long.MAX_VALUE 回绕时过期顺序仍正确")
+    void handlesTickerWrapAroundNearLongMaxValue() {
+        long startNanos = Long.MAX_VALUE - Duration.ofSeconds(10).toNanos();
+        FakeTicker ticker = new FakeTicker(startNanos);
+        CaffeineNonceConsumer consumer = new CaffeineNonceConsumer(10, ticker);
+
+        assertThat(consumer.consume("before-wrap", Duration.ofSeconds(5))).isTrue();
+        assertThat(consumer.consume("after-wrap", Duration.ofSeconds(20))).isTrue();
+        assertThat(consumer.consume("later-after-wrap", Duration.ofSeconds(40))).isTrue();
+
+        ticker.advance(Duration.ofSeconds(5));
+        consumer.cleanUp();
+        assertThat(consumer.estimatedSize()).isEqualTo(2);
+        assertThat(consumer.consume("before-wrap", Duration.ofSeconds(5))).isTrue();
+        assertThat(consumer.consume("after-wrap", Duration.ofSeconds(20))).isFalse();
+
+        ticker.advance(Duration.ofSeconds(15));
+        assertThat(ticker.read()).isNegative();
+        assertThat(consumer.consume("after-wrap", Duration.ofSeconds(10))).isTrue();
+        assertThat(consumer.consume("later-after-wrap", Duration.ofSeconds(10))).isFalse();
+
+        ticker.advance(Duration.ofSeconds(20));
+        assertThat(consumer.consume("later-after-wrap", Duration.ofSeconds(10))).isTrue();
+    }
+
+    @Test
+    @DisplayName("存在 50000 活跃签名时 consume 仍保持次线性延迟")
+    void consumeScalesSublinearlyWithFiftyThousandLiveNonces() {
+        int seedCount = 50_000;
+        int probeCount = 2_000;
+        FakeTicker ticker = new FakeTicker();
+        CaffeineNonceConsumer consumer =
+                new CaffeineNonceConsumer(seedCount + probeCount + 100, ticker);
+        Duration ttl = Duration.ofMinutes(10);
+
+        for (int index = 0; index < seedCount; index++) {
+            assertThat(consumer.consume("seed-" + index, ttl)).isTrue();
+        }
+        assertThat(consumer.estimatedSize()).isEqualTo(seedCount);
+
+        long startNanos = System.nanoTime();
+        for (int index = 0; index < probeCount; index++) {
+            assertThat(consumer.consume("probe-" + index, ttl)).isTrue();
+        }
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        assertThat(consumer.estimatedSize()).isEqualTo(seedCount + probeCount);
+        assertThat(elapsedMillis)
+                .as("2000 consume() calls with 50000 live nonces should be far faster than O(N)")
+                .isLessThan(500L);
+    }
+
     private static final class FakeTicker implements Ticker {
 
-        private final AtomicLong nanos = new AtomicLong();
+        private final AtomicLong nanos;
+
+        FakeTicker() {
+            this(0L);
+        }
+
+        FakeTicker(long initialNanos) {
+            this.nanos = new AtomicLong(initialNanos);
+        }
 
         @Override
         public long read() {
