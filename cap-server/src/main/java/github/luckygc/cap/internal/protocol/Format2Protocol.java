@@ -325,10 +325,8 @@ public final class Format2Protocol {
         if (metadata.expires() != 0 && clock.millis() > metadata.expires()) {
             return instrumentationFailure("instr_expired");
         }
-        if (Boolean.TRUE.equals(solution.get("blocked"))) {
-            return metadata.blockAutomatedBrowsers()
-                    ? instrumentationFailure("instr_automated_browser")
-                    : null;
+        if (Boolean.TRUE.equals(solution.get("blocked")) && metadata.blockAutomatedBrowsers()) {
+            return instrumentationFailure("instr_automated_browser");
         }
         if (Boolean.TRUE.equals(solution.get("timeout"))) {
             return instrumentationFailure("instr_timeout");

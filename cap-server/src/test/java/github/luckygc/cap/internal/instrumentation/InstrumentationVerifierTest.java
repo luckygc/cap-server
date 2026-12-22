@@ -135,7 +135,12 @@ class InstrumentationVerifierTest {
         InstrumentationGenerator.GeneratedInstrumentation nonBlocking =
                 new InstrumentationGenerator.GeneratedInstrumentation(
                         META.id(), META.expires(), META.expectedVals(), META.vars(), false, "blob");
-        assertThat(VERIFIER.verify(nonBlocking, null, true, false).valid()).isTrue();
+        assertThat(VERIFIER.verify(nonBlocking, null, true, false).reason())
+                .isEqualTo("missing_output");
+        assertThat(VERIFIER.verify(nonBlocking, null, true, true).reason())
+                .isEqualTo("instr_timeout");
+        assertThat(VERIFIER.verify(nonBlocking, output(validState()), true, false).valid())
+                .isTrue();
 
         InstrumentationGenerator.GeneratedInstrumentation expiresNow =
                 new InstrumentationGenerator.GeneratedInstrumentation(

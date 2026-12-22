@@ -215,6 +215,49 @@ class ProtocolSecurityTest {
         assertThat(events.get(0).toString()).doesNotContain(suppliedToken, SECRET);
     }
 
+    @Test
+    @DisplayName("Format 2 在 blockAutomatedBrowsers=false 时拒绝仅发送 blocked=true 绕过 instrumentation")
+    void rejectsFormat2BlockedBypassWhenBlockAutomatedBrowsersIsFalse() {
+        Cap cap =
+                Cap.builder(SECRET)
+                        .profile(CapProfile.STRICT)
+                        .protocols(CapProtocol.INSTRUMENTATION)
+                        .instrumentation(InstrumentationOptions.defaults())
+                        .build();
+        ChallengeResponse.Format2 challenge = (ChallengeResponse.Format2) cap.createChallenge();
+
+        RedeemResult result =
+                cap.redeem(
+                        new RedeemRequest(
+                                challenge.token(),
+                                List.of(Map.of("blocked", true)),
+                                null,
+                                false,
+                                false));
+
+        assertThat(result).isEqualTo(new RedeemResult.Failure(false, "instr_missing", true, null));
+    }
+
+    @Test
+    @DisplayName(
+            "Format 1 在 blockAutomatedBrowsers=false 时拒绝仅发送 instrBlocked=true 绕过 instrumentation")
+    void rejectsFormat1BlockedBypassWhenBlockAutomatedBrowsersIsFalse() {
+        Cap cap =
+                Cap.builder(SECRET)
+                        .format1(1, 4, 1)
+                        .instrumentation(InstrumentationOptions.defaults())
+                        .build();
+        ChallengeResponse.Format1 challenge = (ChallengeResponse.Format1) cap.createChallenge();
+        RedeemRequest solved = solve(challenge);
+
+        RedeemResult result =
+                cap.redeem(
+                        new RedeemRequest(
+                                challenge.token(), solved.solutions(), null, true, false));
+
+        assertThat(result).isEqualTo(new RedeemResult.Failure(false, "instr_missing", true, null));
+    }
+
     private static Cap format1Cap() {
         return Cap.builder(SECRET)
                 .format1(1, 4, 1)

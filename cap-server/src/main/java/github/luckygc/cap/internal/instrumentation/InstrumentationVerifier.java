@@ -80,10 +80,8 @@ public final class InstrumentationVerifier {
         if (metadata.expires() != 0 && clock.millis() > metadata.expires()) {
             return failure("instr_expired");
         }
-        if (blocked) {
-            return metadata.blockAutomatedBrowsers()
-                    ? failure("instr_automated_browser")
-                    : VerificationResult.success();
+        if (blocked && metadata.blockAutomatedBrowsers()) {
+            return failure("instr_automated_browser");
         }
         if (timeout) {
             return failure("instr_timeout");

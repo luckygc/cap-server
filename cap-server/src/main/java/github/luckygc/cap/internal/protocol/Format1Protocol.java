@@ -252,21 +252,20 @@ public final class Format1Protocol {
             if (generated.expires() != 0 && clock.millis() > generated.expires()) {
                 return instrumentationFailure("instr_expired");
             }
-            if (instrumentationBlocked) {
-                if (generated.blockAutomatedBrowsers()) {
-                    return instrumentationFailure("instr_automated_browser");
-                }
-            } else if (instrumentationTimeout) {
+            if (instrumentationBlocked && generated.blockAutomatedBrowsers()) {
+                return instrumentationFailure("instr_automated_browser");
+            }
+            if (instrumentationTimeout) {
                 return instrumentationFailure("instr_timeout");
-            } else if (instrumentation == null) {
+            }
+            if (instrumentation == null) {
                 return instrumentationFailure("instr_missing");
-            } else {
-                InstrumentationVerifier.VerificationResult result =
-                        instrumentationVerifier.verify(generated, instrumentation);
-                if (!result.valid()) {
-                    return instrumentationFailure(
-                            result.reason() == null ? "instr_failed" : result.reason());
-                }
+            }
+            InstrumentationVerifier.VerificationResult result =
+                    instrumentationVerifier.verify(generated, instrumentation);
+            if (!result.valid()) {
+                return instrumentationFailure(
+                        result.reason() == null ? "instr_failed" : result.reason());
             }
         }
 

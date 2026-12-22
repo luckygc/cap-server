@@ -128,6 +128,14 @@ nibble 前缀行为与上游保持一致。
 `expectedVals`、`vars`、`blockAutomatedBrowsers`、`expires`。自定义 transformer 是同步受信边界，
 能看到完整脚本和 nonce 相关数据，不受 sandbox 或超时保护。
 
+安全加固差异（刻意偏离上游 `capjs-core@0.1.1`）：当 `blockAutomatedBrowsers=true` 时，客户端上报
+`instr_blocked=true`（Format 1）或 `{"blocked": true}`（Format 2）仍返回
+`instr_automated_browser`（`instr_error=true`）。当 `blockAutomatedBrowsers=false` 时，上游
+`capjs-core@0.1.1` 会直接放行 `blocked=true` 而跳过 `instr` 校验；由于客户端脚本在该模式下不会生成
+`blocked: true`，`cap-server` 刻意忽略未受信任的 `blocked` 标志并继续校验 `timeout` 与 `instr`
+输出，缺失或无效的 `instr` 会按正常流程拒绝（如 `instr_missing` / `instr_failed`），避免绕过
+instrumentation 验证。
+
 ## AES-256-GCM wire
 
 协议严格复现上游 `core/src/crypto.js`：
