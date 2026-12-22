@@ -1,10 +1,10 @@
 package github.luckygc.cap.internal.instrumentation;
 
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.ToIntFunction;
+import java.util.random.RandomGenerator;
 
 /** 构造 capjs-core 0.1.1 的浏览器自动化标记抽样检查。 */
 final class BrowserChecks {
@@ -66,7 +66,7 @@ final class BrowserChecks {
             String hashFunction,
             String hashSet,
             ToIntFunction<String> hash,
-            SecureRandom random) {
+            RandomGenerator random) {
         String winHashes = hashes(WINDOW_PROP_MARKERS, hash);
         String docHashes = hashes(DOC_PROP_MARKERS, hash);
         String attrHashes = hashes(ATTR_SUBSTRING_MARKERS, hash);
@@ -175,12 +175,12 @@ final class BrowserChecks {
                 .formatted(blocked, String.join("", checks.subList(0, 8)), id);
     }
 
-    static String variable(SecureRandom random) {
+    static String variable(RandomGenerator random) {
         int length = 4 + (int) (random.nextDouble() * 7);
         return variable(random, length);
     }
 
-    static String variable(SecureRandom random, int length) {
+    static String variable(RandomGenerator random, int length) {
         String letters = "abcdefghijklmnopqrstuvwxyz";
         String characters = letters + "0123456789";
         StringBuilder value = new StringBuilder(length);
@@ -191,7 +191,7 @@ final class BrowserChecks {
         return value.toString();
     }
 
-    static <T> void shuffle(List<T> values, SecureRandom random) {
+    static <T> void shuffle(List<T> values, RandomGenerator random) {
         for (int index = values.size() - 1; index > 0; index--) {
             int other = (int) (random.nextDouble() * (index + 1));
             Collections.swap(values, index, other);
