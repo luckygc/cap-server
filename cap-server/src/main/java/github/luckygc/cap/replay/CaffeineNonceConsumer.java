@@ -1,18 +1,15 @@
 package github.luckygc.cap.replay;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.Expiry;
-import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.Ticker;
 import github.luckygc.cap.NonceConsumer;
 import java.time.Duration;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 
 /**
- * 使用本机 Caffeine 缓存原子消费 JWT 签名，仅保证单 JVM 内的防重放。缓存采用硬容量，签名在 TTL 内不会提前淘汰；容量耗尽时抛出异常。默认容量为 100000，可配置范围为
+ * 使用本机内存原子消费 JWT 签名，仅保证单 JVM 内的防重放。缓存采用硬容量，签名在 TTL 内不会提前淘汰；容量耗尽时抛出异常。默认容量为 100000，可配置范围为
  * 1..10000000。
  */
 public final class CaffeineNonceConsumer implements NonceConsumer {
@@ -25,8 +22,8 @@ public final class CaffeineNonceConsumer implements NonceConsumer {
     private static final long MINIMUM_TTL_NANOS = 1;
     private static final long MAXIMUM_TTL_NANOS = MAXIMUM_TTL.toNanos();
 
-    private final Cache<String, Long> cache;
-    private final Map<String, Long> deadlines = new LinkedHashMap<>();
+    private final Map<String, Long> activeDeadlines = new HashMap<>();
+    private final PriorityQueue<ExpirationEntry> expirationQueue = new PriorityQueue<>();
     private final long maximumSize;
     private final Ticker ticker;
 
@@ -46,13 +43,6 @@ public final class CaffeineNonceConsumer implements NonceConsumer {
         }
         this.ticker = Objects.requireNonNull(ticker, "ticker");
         this.maximumSize = maximumSize;
-        cache =
-                Caffeine.newBuilder()
-                        .executor(Runnable::run)
-                        .ticker(ticker)
-                        .expireAfter(new PerEntryExpiry())
-                        .removalListener(this::onRemoval)
-                        .build();
     }
 
     @Override
@@ -61,30 +51,36 @@ public final class CaffeineNonceConsumer implements NonceConsumer {
         Objects.requireNonNull(ttl, "ttl");
         long ttlNanos = clampTtl(ttl);
         long now = ticker.read();
-        cache.cleanUp();
-        deadlines.entrySet().removeIf(entry -> entry.getValue() - now <= 0);
-        if (deadlines.containsKey(signatureHex)) {
+        evictExpired(now);
+        if (activeDeadlines.containsKey(signatureHex)) {
             return false;
         }
-        if (deadlines.size() >= maximumSize) {
+        if (activeDeadlines.size() >= maximumSize) {
             throw new IllegalStateException("nonce cache capacity exhausted");
         }
         long deadline = now + ttlNanos;
-        deadlines.put(signatureHex, deadline);
-        cache.put(signatureHex, deadline);
+        activeDeadlines.put(signatureHex, deadline);
+        expirationQueue.add(new ExpirationEntry(signatureHex, deadline));
         return true;
     }
 
     synchronized long estimatedSize() {
-        return deadlines.size();
+        return activeDeadlines.size();
     }
 
-    void cleanUp() {
-        cache.cleanUp();
+    synchronized void cleanUp() {
+        evictExpired(ticker.read());
     }
 
-    private synchronized void onRemoval(String key, Long deadlineNanos, RemovalCause cause) {
-        deadlines.remove(key, deadlineNanos);
+    private void evictExpired(long now) {
+        while (!expirationQueue.isEmpty()) {
+            ExpirationEntry earliest = expirationQueue.peek();
+            if (earliest == null || earliest.deadlineNanos() - now > 0) {
+                break;
+            }
+            expirationQueue.poll();
+            activeDeadlines.remove(earliest.signatureHex(), earliest.deadlineNanos());
+        }
     }
 
     private static long clampTtl(Duration ttl) {
@@ -97,23 +93,13 @@ public final class CaffeineNonceConsumer implements NonceConsumer {
         return Math.max(MINIMUM_TTL_NANOS, ttl.toNanos());
     }
 
-    private static final class PerEntryExpiry implements Expiry<String, Long> {
+    private record ExpirationEntry(String signatureHex, long deadlineNanos)
+            implements Comparable<ExpirationEntry> {
 
         @Override
-        public long expireAfterCreate(String key, Long deadlineNanos, long currentTime) {
-            return Math.max(0, deadlineNanos - currentTime);
-        }
-
-        @Override
-        public long expireAfterUpdate(
-                String key, Long ttlNanos, long currentTime, long currentDuration) {
-            return currentDuration;
-        }
-
-        @Override
-        public long expireAfterRead(
-                String key, Long ttlNanos, long currentTime, long currentDuration) {
-            return currentDuration;
+        public int compareTo(ExpirationEntry other) {
+            // 使用有符号差值比较，在最大 24 小时 TTL 下可安全处理 System.nanoTime() 回绕。
+            return Long.signum(this.deadlineNanos - other.deadlineNanos);
         }
     }
 }
