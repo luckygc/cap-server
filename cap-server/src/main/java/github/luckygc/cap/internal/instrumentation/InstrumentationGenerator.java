@@ -4,6 +4,7 @@ import github.luckygc.cap.InstrumentationOptions;
 import github.luckygc.cap.InstrumentationTransformer;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Clock;
@@ -13,7 +14,6 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
-import java.util.SplittableRandom;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 import java.util.random.RandomGenerator;
@@ -35,7 +35,7 @@ public final class InstrumentationGenerator {
             ThreadLocal.withInitial(SecureRandom::new);
 
     private final Supplier<SecureRandom> randomSupplier;
-    private final boolean useSplittableRandom;
+    private final boolean bufferScriptRandom;
     private final Clock clock;
 
     public InstrumentationGenerator() {
@@ -52,15 +52,15 @@ public final class InstrumentationGenerator {
         this(constantSupplier(random), false, clock);
     }
 
-    /** 使用线程局部随机源提供者与每 challenge 独立 SplittableRandom，供生产协议路径使用。 */
+    /** 生产路径按线程获取安全随机源，在单次 challenge 内批量读取脚本所需的随机字节。 */
     public InstrumentationGenerator(Supplier<SecureRandom> randomSupplier, Clock clock) {
         this(randomSupplier, true, clock);
     }
 
     private InstrumentationGenerator(
-            Supplier<SecureRandom> randomSupplier, boolean useSplittableRandom, Clock clock) {
+            Supplier<SecureRandom> randomSupplier, boolean bufferScriptRandom, Clock clock) {
         this.randomSupplier = Objects.requireNonNull(randomSupplier, "randomSupplier");
-        this.useSplittableRandom = useSplittableRandom;
+        this.bufferScriptRandom = bufferScriptRandom;
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
@@ -76,7 +76,7 @@ public final class InstrumentationGenerator {
         SecureRandom secureRandom = randomSupplier.get();
         String id = randomHex(secureRandom, 16);
         RandomGenerator scriptRandom =
-                useSplittableRandom ? new SplittableRandom(nextSeed(secureRandom)) : secureRandom;
+                bufferScriptRandom ? bufferedRandom(secureRandom) : secureRandom;
         List<String> variables = new ArrayList<>(VARIABLE_COUNT);
         for (int index = 0; index < VARIABLE_COUNT; index++) {
             variables.add(BrowserChecks.variable(scriptRandom, 12));
@@ -388,14 +388,17 @@ public final class InstrumentationGenerator {
         return HEX.formatHex(bytes);
     }
 
-    private static long nextSeed(SecureRandom random) {
-        byte[] seedBytes = new byte[Long.BYTES];
-        random.nextBytes(seedBytes);
-        long seed = 0L;
-        for (byte value : seedBytes) {
-            seed = (seed << Byte.SIZE) | (value & 0xffL);
-        }
-        return seed;
+    /** 缓冲区只属于本次生成调用，每次耗尽后直接从安全随机源补充。 */
+    private static RandomGenerator bufferedRandom(SecureRandom random) {
+        ByteBuffer buffer = ByteBuffer.allocate(64 * Long.BYTES);
+        buffer.limit(0);
+        return () -> {
+            if (!buffer.hasRemaining()) {
+                random.nextBytes(buffer.array());
+                buffer.clear();
+            }
+            return buffer.getLong();
+        };
     }
 
     private static Supplier<SecureRandom> constantSupplier(SecureRandom random) {

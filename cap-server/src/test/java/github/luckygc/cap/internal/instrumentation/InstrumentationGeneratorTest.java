@@ -245,6 +245,29 @@ class InstrumentationGeneratorTest {
     }
 
     @Test
+    @DisplayName("生产路径批量读取安全随机字节，不以短种子替代脚本随机源")
+    void scriptUsesBatchesOfSecureRandomBytes() {
+        List<Integer> reads = new ArrayList<>();
+        SecureRandom source =
+                new SecureRandom() {
+                    @Override
+                    public void nextBytes(byte[] bytes) {
+                        reads.add(bytes.length);
+                        super.nextBytes(bytes);
+                    }
+                };
+        InstrumentationGenerator generator =
+                new InstrumentationGenerator(() -> source, Clock.fixed(NOW, ZoneOffset.UTC));
+
+        generator.generate(InstrumentationOptions.defaults());
+
+        assertThat(reads.get(0)).isEqualTo(16);
+        assertThat(reads.subList(1, reads.size()))
+                .isNotEmpty()
+                .allMatch(size -> size >= Long.BYTES * 4);
+    }
+
+    @Test
     @DisplayName("默认生成器在多线程并发下生成唯一 challenge ID 与合法脚本")
     void generatesUniqueIdsAndValidScriptsConcurrently() throws Exception {
         InstrumentationGenerator generator = new InstrumentationGenerator();
