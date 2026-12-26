@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /** capjs-core Format 2 的有序多协议 challenge 生成与验证。 */
@@ -33,6 +34,8 @@ public final class Format2Protocol {
     private static final int MAX_DIFFICULTY = 16;
     private static final int MAX_PROTOCOL_MAP_ENTRIES = 16;
     private static final HexFormat HEX = HexFormat.of();
+    private static final ThreadLocal<SecureRandom> DEFAULT_RANDOM =
+            ThreadLocal.withInitial(SecureRandom::new);
 
     private final JwtCodec jwt;
     private final EncryptedMetadataCodec encryptedMetadata;
@@ -45,7 +48,7 @@ public final class Format2Protocol {
     private final InstrumentationGenerator instrumentationGenerator;
     private final InstrumentationVerifier instrumentationVerifier;
     private final Clock clock;
-    private final SecureRandom random;
+    private final Supplier<SecureRandom> randomSupplier;
 
     /** 使用调用方配置的协议顺序和协议组件。 */
     public Format2Protocol(
@@ -65,7 +68,8 @@ public final class Format2Protocol {
                 rswMinter,
                 instrumentationOptions,
                 Clock.systemUTC(),
-                new SecureRandom());
+                DEFAULT_RANDOM::get,
+                null);
     }
 
     Format2Protocol(
@@ -78,6 +82,30 @@ public final class Format2Protocol {
             InstrumentationOptions instrumentationOptions,
             Clock clock,
             SecureRandom random) {
+        this(
+                secret,
+                protocols,
+                count,
+                size,
+                difficulty,
+                rswMinter,
+                instrumentationOptions,
+                clock,
+                constantSupplier(random),
+                random);
+    }
+
+    private Format2Protocol(
+            String secret,
+            List<CapProtocol> protocols,
+            int count,
+            int size,
+            int difficulty,
+            RswSupport.@Nullable RswMinter rswMinter,
+            InstrumentationOptions instrumentationOptions,
+            Clock clock,
+            Supplier<SecureRandom> randomSupplier,
+            @Nullable SecureRandom explicitRandom) {
         this.protocols = validatedProtocols(protocols, rswMinter);
         if (this.protocols.contains(CapProtocol.SHA256_POW)) {
             validatePowParameters(count, size, difficulty);
@@ -89,10 +117,16 @@ public final class Format2Protocol {
         this.instrumentationOptions =
                 Objects.requireNonNull(instrumentationOptions, "instrumentationOptions");
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.random = Objects.requireNonNull(random, "random");
+        this.randomSupplier = Objects.requireNonNull(randomSupplier, "randomSupplier");
         jwt = new JwtCodec(secret);
-        encryptedMetadata = new EncryptedMetadataCodec(secret, random);
-        instrumentationGenerator = new InstrumentationGenerator(random, clock);
+        encryptedMetadata =
+                explicitRandom != null
+                        ? new EncryptedMetadataCodec(secret, explicitRandom)
+                        : new EncryptedMetadataCodec(secret, randomSupplier);
+        instrumentationGenerator =
+                explicitRandom != null
+                        ? new InstrumentationGenerator(explicitRandom, clock)
+                        : new InstrumentationGenerator(randomSupplier, clock);
         instrumentationVerifier = new InstrumentationVerifier(clock);
     }
 
@@ -117,7 +151,7 @@ public final class Format2Protocol {
         metadata.put("expected", expected);
         Map<String, @Nullable Object> payload = new LinkedHashMap<>();
         payload.put("f", 2);
-        payload.put("n", randomHex(16));
+        payload.put("n", randomHex(randomSupplier.get(), 16));
         payload.put("exp", expires);
         payload.put("iat", issuedAt);
         payload.put("ev", encryptedMetadata.encryptFormat2(metadata));
@@ -192,9 +226,10 @@ public final class Format2Protocol {
     private void generatePow(
             List<ChallengeResponse.ProtocolChallenge> challenges,
             List<Map<String, @Nullable Object>> expected) {
+        SecureRandom random = randomSupplier.get();
         String target = "0".repeat(difficulty);
         for (int index = 0; index < count; index++) {
-            String salt = randomHex(size);
+            String salt = randomHex(random, size);
             Map<String, @Nullable Object> challengePayload = new LinkedHashMap<>();
             challengePayload.put("salt", salt);
             challengePayload.put("target", target);
@@ -568,10 +603,15 @@ public final class Format2Protocol {
         }
     }
 
-    private String randomHex(int byteLength) {
+    private static String randomHex(SecureRandom random, int byteLength) {
         byte[] bytes = new byte[byteLength];
         random.nextBytes(bytes);
         return HEX.formatHex(bytes);
+    }
+
+    private static Supplier<SecureRandom> constantSupplier(SecureRandom random) {
+        Objects.requireNonNull(random, "random");
+        return () -> random;
     }
 
     private static ProtocolFailure failure(String reason) {

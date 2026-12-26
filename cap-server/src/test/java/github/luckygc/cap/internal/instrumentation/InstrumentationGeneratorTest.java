@@ -15,9 +15,16 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -235,6 +242,83 @@ class InstrumentationGeneratorTest {
                         () ->
                                 generator.generate(
                                         InstrumentationOptions.defaults(), Duration.ofNanos(1)));
+    }
+
+    @Test
+    @DisplayName("生产路径批量读取安全随机字节，不以短种子替代脚本随机源")
+    void scriptUsesBatchesOfSecureRandomBytes() {
+        List<Integer> reads = new ArrayList<>();
+        SecureRandom source =
+                new SecureRandom() {
+                    @Override
+                    public void nextBytes(byte[] bytes) {
+                        reads.add(bytes.length);
+                        super.nextBytes(bytes);
+                    }
+                };
+        InstrumentationGenerator generator =
+                new InstrumentationGenerator(() -> source, Clock.fixed(NOW, ZoneOffset.UTC));
+
+        generator.generate(InstrumentationOptions.defaults());
+
+        assertThat(reads.get(0)).isEqualTo(16);
+        assertThat(reads.subList(1, reads.size()))
+                .isNotEmpty()
+                .allMatch(size -> size >= Long.BYTES * 4);
+    }
+
+    @Test
+    @DisplayName("默认生成器在多线程并发下生成唯一 challenge ID 与合法脚本")
+    void generatesUniqueIdsAndValidScriptsConcurrently() throws Exception {
+        InstrumentationGenerator generator = new InstrumentationGenerator();
+        InstrumentationOptions options =
+                InstrumentationOptions.builder().level(3).blockAutomatedBrowsers(true).build();
+        int threads = 8;
+        int perThread = 25;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<List<InstrumentationGenerator.GeneratedInstrumentation>>> futures =
+                    new ArrayList<>(threads);
+            for (int thread = 0; thread < threads; thread++) {
+                futures.add(
+                        pool.submit(
+                                () -> {
+                                    ready.countDown();
+                                    start.await();
+                                    List<InstrumentationGenerator.GeneratedInstrumentation>
+                                            results = new ArrayList<>(perThread);
+                                    for (int index = 0; index < perThread; index++) {
+                                        results.add(generator.generate(options));
+                                    }
+                                    return results;
+                                }));
+            }
+            ready.await();
+            start.countDown();
+
+            Set<String> ids = new HashSet<>(threads * perThread);
+            for (Future<List<InstrumentationGenerator.GeneratedInstrumentation>> future : futures) {
+                for (InstrumentationGenerator.GeneratedInstrumentation generated : future.get()) {
+                    assertThat(generated.id()).matches("[0-9a-f]{32}");
+                    assertThat(ids.add(generated.id())).isTrue();
+                    assertThat(generated.vars())
+                            .hasSize(4)
+                            .allMatch(value -> value.matches("[a-z][a-z0-9]{11}"));
+                    assertThat(generated.expectedVals())
+                            .hasSize(4)
+                            .allMatch(value -> value >= 100_000 && value < 1_000_000);
+                    String script = inflate(generated.instrumentation());
+                    assertThat(script)
+                            .contains(generated.id(), "postMessage", "cap:instr", "Date.now()")
+                            .contains("new Function", "CustomEvent");
+                }
+            }
+            assertThat(ids).hasSize(threads * perThread);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private static InstrumentationGenerator generator(long seed) {

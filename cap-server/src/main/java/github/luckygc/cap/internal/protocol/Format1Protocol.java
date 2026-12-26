@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /** capjs-core Format 1 的无状态 SHA-256 PoW 生成与验证。 */
@@ -34,13 +35,15 @@ public final class Format1Protocol {
     private static final int MAX_SIZE = 256;
     private static final int MAX_DIFFICULTY = 16;
     private static final HexFormat HEX = HexFormat.of();
+    private static final ThreadLocal<SecureRandom> DEFAULT_RANDOM =
+            ThreadLocal.withInitial(SecureRandom::new);
 
     private final JwtCodec jwt;
     private final int count;
     private final int size;
     private final int difficulty;
     private final Clock clock;
-    private final SecureRandom random;
+    private final Supplier<SecureRandom> randomSupplier;
     private final @Nullable InstrumentationOptions instrumentationOptions;
     private final EncryptedMetadataCodec encryptedMetadata;
     private final InstrumentationGenerator instrumentationGenerator;
@@ -70,7 +73,8 @@ public final class Format1Protocol {
                 difficulty,
                 instrumentationOptions,
                 Clock.systemUTC(),
-                new SecureRandom());
+                DEFAULT_RANDOM::get,
+                null);
     }
 
     Format1Protocol(
@@ -86,16 +90,42 @@ public final class Format1Protocol {
             @Nullable InstrumentationOptions instrumentationOptions,
             Clock clock,
             SecureRandom random) {
+        this(
+                secret,
+                count,
+                size,
+                difficulty,
+                instrumentationOptions,
+                clock,
+                constantSupplier(random),
+                random);
+    }
+
+    private Format1Protocol(
+            String secret,
+            int count,
+            int size,
+            int difficulty,
+            @Nullable InstrumentationOptions instrumentationOptions,
+            Clock clock,
+            Supplier<SecureRandom> randomSupplier,
+            @Nullable SecureRandom explicitRandom) {
         validateParameters(count, size, difficulty);
         jwt = new JwtCodec(secret);
         this.count = count;
         this.size = size;
         this.difficulty = difficulty;
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.random = Objects.requireNonNull(random, "random");
+        this.randomSupplier = Objects.requireNonNull(randomSupplier, "randomSupplier");
         this.instrumentationOptions = instrumentationOptions;
-        encryptedMetadata = new EncryptedMetadataCodec(secret, random);
-        instrumentationGenerator = new InstrumentationGenerator(random, clock);
+        encryptedMetadata =
+                explicitRandom != null
+                        ? new EncryptedMetadataCodec(secret, explicitRandom)
+                        : new EncryptedMetadataCodec(secret, randomSupplier);
+        instrumentationGenerator =
+                explicitRandom != null
+                        ? new InstrumentationGenerator(explicitRandom, clock)
+                        : new InstrumentationGenerator(randomSupplier, clock);
         instrumentationVerifier = new InstrumentationVerifier(clock);
     }
 
@@ -105,7 +135,7 @@ public final class Format1Protocol {
         long issuedAt = clock.millis();
         long expires = Math.addExact(issuedAt, options.ttl().toMillis());
         byte[] nonce = new byte[25];
-        random.nextBytes(nonce);
+        randomSupplier.get().nextBytes(nonce);
 
         Map<String, @Nullable Object> payload = new LinkedHashMap<>();
         payload.put("n", HEX.formatHex(nonce));
@@ -369,6 +399,11 @@ public final class Format1Protocol {
             vars.add(variable);
         }
         return new GeneratedInstrumentation(id, expires, expected, vars, blocked, "metadata-only");
+    }
+
+    private static Supplier<SecureRandom> constantSupplier(SecureRandom random) {
+        Objects.requireNonNull(random, "random");
+        return () -> random;
     }
 
     /** 验证结果仅供后续统一 replay 与 token 签发流程使用。 */

@@ -5,7 +5,9 @@ import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -19,19 +21,26 @@ public final class EncryptedMetadataCodec {
     private static final int TAG_BYTES = TAG_BITS / Byte.SIZE;
     private static final byte[] FORMAT_1_INFO = CryptoSupport.utf8("cap:enc-v1");
     private static final byte[] FORMAT_2_INFO = CryptoSupport.utf8("cap:fmt2-v1");
+    private static final ThreadLocal<SecureRandom> DEFAULT_RANDOM =
+            ThreadLocal.withInitial(SecureRandom::new);
 
     private final byte[] secret;
-    private final SecureRandom random;
+    private final Supplier<SecureRandom> randomSupplier;
     private final ProtocolJsonCodec jsonCodec;
 
     public EncryptedMetadataCodec(String secret) {
-        this(secret, new SecureRandom());
+        this(secret, DEFAULT_RANDOM::get);
     }
 
     /** 使用调用方随机源，供内部协议组合器和确定性互操作测试注入。 */
     public EncryptedMetadataCodec(String secret, SecureRandom random) {
+        this(secret, constantSupplier(random));
+    }
+
+    /** 使用随机源提供者，供生产协议路径按线程获取独立 SecureRandom。 */
+    public EncryptedMetadataCodec(String secret, Supplier<SecureRandom> randomSupplier) {
         this.secret = CryptoSupport.secretBytes(secret);
-        this.random = random;
+        this.randomSupplier = Objects.requireNonNull(randomSupplier, "randomSupplier");
         this.jsonCodec = new ProtocolJsonCodec();
     }
 
@@ -56,7 +65,7 @@ public final class EncryptedMetadataCodec {
     }
 
     private String encrypt(Map<String, @Nullable Object> metadata, byte[] info) {
-        byte[] iv = CryptoSupport.randomBytes(random, IV_BYTES);
+        byte[] iv = CryptoSupport.randomBytes(randomSupplier.get(), IV_BYTES);
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key(info), new GCMParameterSpec(TAG_BITS, iv));
@@ -93,5 +102,10 @@ public final class EncryptedMetadataCodec {
 
     private SecretKeySpec key(byte[] info) {
         return new SecretKeySpec(CryptoSupport.hmacSha256(secret, info), "AES");
+    }
+
+    private static Supplier<SecureRandom> constantSupplier(SecureRandom random) {
+        Objects.requireNonNull(random, "random");
+        return () -> random;
     }
 }

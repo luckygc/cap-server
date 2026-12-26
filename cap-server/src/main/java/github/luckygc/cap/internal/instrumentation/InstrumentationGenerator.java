@@ -4,6 +4,7 @@ import github.luckygc.cap.InstrumentationOptions;
 import github.luckygc.cap.InstrumentationTransformer;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Clock;
@@ -13,7 +14,9 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.random.RandomGenerator;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 
@@ -28,12 +31,15 @@ public final class InstrumentationGenerator {
     private static final int MAX_COMPRESSED_BYTES = 262_144;
     private static final int MAX_BLOB_CHARACTERS = 349_528;
     private static final HexFormat HEX = HexFormat.of();
+    private static final ThreadLocal<SecureRandom> DEFAULT_RANDOM =
+            ThreadLocal.withInitial(SecureRandom::new);
 
-    private final SecureRandom random;
+    private final Supplier<SecureRandom> randomSupplier;
+    private final boolean bufferScriptRandom;
     private final Clock clock;
 
     public InstrumentationGenerator() {
-        this(new SecureRandom(), Clock.systemUTC());
+        this(DEFAULT_RANDOM::get, true, Clock.systemUTC());
     }
 
     /** 返回仅供 library 生成模板使用的内置 transformer，不暴露其 internal 实现类型。 */
@@ -41,9 +47,20 @@ public final class InstrumentationGenerator {
         return BuiltinInstrumentationTransformer.INSTANCE;
     }
 
-    /** 使用调用方时钟与随机源，供内部协议组合器注入。 */
+    /** 使用调用方时钟与随机源，供内部协议组合器和确定性测试注入。 */
     public InstrumentationGenerator(SecureRandom random, Clock clock) {
-        this.random = Objects.requireNonNull(random, "random");
+        this(constantSupplier(random), false, clock);
+    }
+
+    /** 生产路径按线程获取安全随机源，在单次 challenge 内批量读取脚本所需的随机字节。 */
+    public InstrumentationGenerator(Supplier<SecureRandom> randomSupplier, Clock clock) {
+        this(randomSupplier, true, clock);
+    }
+
+    private InstrumentationGenerator(
+            Supplier<SecureRandom> randomSupplier, boolean bufferScriptRandom, Clock clock) {
+        this.randomSupplier = Objects.requireNonNull(randomSupplier, "randomSupplier");
+        this.bufferScriptRandom = bufferScriptRandom;
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
@@ -56,24 +73,30 @@ public final class InstrumentationGenerator {
     public GeneratedInstrumentation generate(InstrumentationOptions options, Duration ttl) {
         Objects.requireNonNull(options, "options");
         validateTtl(ttl);
-        String id = randomHex(16);
+        SecureRandom secureRandom = randomSupplier.get();
+        String id = randomHex(secureRandom, 16);
+        RandomGenerator scriptRandom =
+                bufferScriptRandom ? bufferedRandom(secureRandom) : secureRandom;
         List<String> variables = new ArrayList<>(VARIABLE_COUNT);
         for (int index = 0; index < VARIABLE_COUNT; index++) {
-            variables.add(BrowserChecks.variable(random, 12));
+            variables.add(BrowserChecks.variable(scriptRandom, 12));
         }
         int[] initial = {
-            fastRandom(10, 250), fastRandom(10, 250), fastRandom(10, 250), fastRandom(10, 250)
+            fastRandom(scriptRandom, 10, 250),
+            fastRandom(scriptRandom, 10, 250),
+            fastRandom(scriptRandom, 10, 250),
+            fastRandom(scriptRandom, 10, 250)
         };
         int[] values = initial.clone();
-        int correctKey = fastRandom(1_000, 9_000);
+        int correctKey = fastRandom(scriptRandom, 1_000, 9_000);
         int badKey;
         do {
-            badKey = fastRandom(1_000, 9_000);
+            badKey = fastRandom(scriptRandom, 1_000, 9_000);
         } while (badKey == correctKey);
         values[0] ^= correctKey;
 
-        String functionHelper = BrowserChecks.variable(random);
-        String domHelper = BrowserChecks.variable(random);
+        String functionHelper = BrowserChecks.variable(scriptRandom);
+        String domHelper = BrowserChecks.variable(scriptRandom);
         StringBuilder equations = new StringBuilder(8_192);
         equations.append(
                 "function %1$s(a,b,c){function F(d){this.v=function(){return this.k^d;}};var p={k:c};var i=new F(a);i.k=b;F.prototype=p;return i.v()|(new F(b)).v();}"
@@ -86,10 +109,10 @@ public final class InstrumentationGenerator {
                         .formatted(variables.get(0), correctKey, badKey));
 
         for (int index = 0; index < OPERATION_COUNT; index++) {
-            appendOperation(equations, variables, values, functionHelper, domHelper);
+            appendOperation(equations, variables, values, functionHelper, domHelper, scriptRandom);
         }
         for (int index = 0; index < VARIABLE_COUNT; index++) {
-            int salt = fastRandom(100_000, 999_999);
+            int salt = fastRandom(scriptRandom, 100_000, 999_999);
             equations.append(
                     "%1$s=((%1$s^%2$d)&0x7FFFFFFF)%%900000+100000;"
                             .formatted(variables.get(index), salt));
@@ -102,7 +125,8 @@ public final class InstrumentationGenerator {
                         variables,
                         initial,
                         equations.toString(),
-                        options.blockAutomatedBrowsers());
+                        options.blockAutomatedBrowsers(),
+                        scriptRandom);
         String transformed;
         try {
             transformed = options.transformer().transform(script, options.level());
@@ -130,17 +154,18 @@ public final class InstrumentationGenerator {
                 id, expires, expected, variables, options.blockAutomatedBrowsers(), blob);
     }
 
-    private void appendOperation(
+    private static void appendOperation(
             StringBuilder equations,
             List<String> variables,
             int[] values,
             String functionHelper,
-            String domHelper) {
-        int operation = fastRandom(0, 5);
-        int destination = fastRandom(0, 3);
-        int source1 = fastRandom(0, 3);
-        int source2 = fastRandom(0, 3);
-        int source3 = fastRandom(0, 3);
+            String domHelper,
+            RandomGenerator random) {
+        int operation = fastRandom(random, 0, 5);
+        int destination = fastRandom(random, 0, 3);
+        int source1 = fastRandom(random, 0, 3);
+        int source2 = fastRandom(random, 0, 3);
+        int source3 = fastRandom(random, 0, 3);
         String dest = variables.get(destination);
         String src1 = variables.get(source1);
         String src2 = variables.get(source2);
@@ -179,12 +204,13 @@ public final class InstrumentationGenerator {
         }
     }
 
-    private String buildClientScript(
+    private static String buildClientScript(
             String id,
             List<String> variables,
             int[] initial,
             String equations,
-            boolean blockAutomatedBrowsers) {
+            boolean blockAutomatedBrowsers,
+            RandomGenerator random) {
         int seed = random.nextInt(1, 0x7fffffff);
         ToIntFunction<String> hash = value -> hashWith(seed, value);
         String hashFunction = BrowserChecks.variable(random);
@@ -352,14 +378,32 @@ public final class InstrumentationGenerator {
         return current;
     }
 
-    private int fastRandom(int minimum, int maximum) {
+    private static int fastRandom(RandomGenerator random, int minimum, int maximum) {
         return minimum + (int) (random.nextDouble() * (maximum - minimum + 1));
     }
 
-    private String randomHex(int byteLength) {
+    private static String randomHex(SecureRandom random, int byteLength) {
         byte[] bytes = new byte[byteLength];
         random.nextBytes(bytes);
         return HEX.formatHex(bytes);
+    }
+
+    /** 缓冲区只属于本次生成调用，每次耗尽后直接从安全随机源补充。 */
+    private static RandomGenerator bufferedRandom(SecureRandom random) {
+        ByteBuffer buffer = ByteBuffer.allocate(64 * Long.BYTES);
+        buffer.limit(0);
+        return () -> {
+            if (!buffer.hasRemaining()) {
+                random.nextBytes(buffer.array());
+                buffer.clear();
+            }
+            return buffer.getLong();
+        };
+    }
+
+    private static Supplier<SecureRandom> constantSupplier(SecureRandom random) {
+        Objects.requireNonNull(random, "random");
+        return () -> random;
     }
 
     private static byte[] deflateRaw(byte[] script) {
